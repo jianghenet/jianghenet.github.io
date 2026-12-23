@@ -371,7 +371,7 @@ XiangqiRules.ways.j = function (piece, map) {
   }
 
   if (piece.isRed()) { //红方
-    if (flyingGeneral && blackY > redY) { // 红将只能向上飞将
+    if (flyingGeneral && blackY < redY) { // 红将只能向上飞将
       d.push([blackX, blackY]);
     }
     //下
@@ -477,15 +477,12 @@ XiangqiRules.ways.z = function (piece, map) {
   }
   var d = [];
 
-  // 卒子统一移动规则（从玩家视角看都是向上移动）
-  const forwardY = y - 1; // 向上移动
-  if (forwardY >= 0 && (!map[forwardY][x] || XiangqiTeller.getPiceColor(map[forwardY][x]) != piece.colour)) {
+  const forwardY = y + (piece.isRed() ? -1 : 1);
+  if (forwardY >= 0 && forwardY <= 9 && (!map[forwardY][x] || XiangqiTeller.getPiceColor(map[forwardY][x]) != piece.colour)) {
     d.push([x, forwardY]);
   }
 
-  // 过河判断（从玩家视角看，过河是y <= 4）
-  console.log(y);
-  if (y <= 4) {
+  if (piece.isRed() ? y <= 4 : y >= 5) {
     // 右
     if (x + 1 <= 8 && (!map[y][x + 1] || XiangqiTeller.getPiceColor(map[y][x + 1]) != piece.colour)) {
       d.push([x + 1, y]);
@@ -841,54 +838,48 @@ class GameDot {
 
 var AI = {
   maxDepth: 6,//搜索深度
+  maxTime: 6000,
+  mateValue: 50000,
   getGoodMove(map, partSide) {
-    //人工智能开始运作
-    var startedTime = new Date().getTime();
+    var startedTime = Date.now();
     AI.number = 0;
+    AI.deadline = startedTime + Math.min(AI.maxTime, Math.max(1000, (AI.maxDepth - 3) * 1500));
+    AI.timedOut = false;
+    var searchMap = deepClone(map);
+    var val = null;
+    var completedDepth = 0;
 
-    var val = getAlphaBeta(-99999, 99999, AI.maxDepth, deepClone(map), partSide);
+    for (var depth = 1; depth <= AI.maxDepth; depth++) {
+      var result = getAlphaBeta(-Infinity, Infinity, depth, searchMap, partSide, 0);
+      if (AI.timedOut) break;
+      if (!result.key) break;
+      val = result;
+      completedDepth = depth;
+      if (Math.abs(val.value) >= AI.mateValue - depth) break;
+    }
 
-    //-8888表示被将死
-    if (val && val.value != -8888) {
+    if (!val && AI.timedOut) {
+      var fallback = AI.getMoves(map, partSide, true)[0];
+      if (fallback) val = { key: fallback.key, x: fallback.newX, y: fallback.newY, value: 0 };
+    }
+
+    if (val) {
       let piece = XiangqiTeller.pieceCreatFactory(map, val.key);
-
-      // 检查是否是的第一手棋
-      var isFirstMove = refereeingOfficer.phaseContext.length === 0;
-
-      // 检查是否是将军移动
-      var targetPiece = map[val.y][val.x];
-      if (targetPiece && ((targetPiece === 'j0' && !playerIsRed) || (targetPiece === 'J0' && playerIsRed))) {
-        // 如果是将军移动且是第一手棋，重新获取一步不将军的走法
-        if (isFirstMove) {
-          var safeResult = getAlphaBeta(-99999, 99999, AI.maxDepth, deepClone(map), partSide);
-          while (safeResult && map[safeResult.y][safeResult.x] &&
-            ((map[safeResult.y][safeResult.x] === 'j0' && !playerIsRed) ||
-              (map[safeResult.y][safeResult.x] === 'J0' && playerIsRed))) {
-            safeResult = getAlphaBeta(-99999, 99999, AI.maxDepth, deepClone(map), partSide);
-          }
-          if (safeResult) {
-            val = safeResult;
-            piece = XiangqiTeller.pieceCreatFactory(map, val.key);
-          }
-        }
-      }
-
-      var nowTime = new Date().getTime();
       console.log('最佳着法：' + XiangqiTeller.makeMovesHumanReadable(piece, piece.x, piece.y, val.x, val.y) +
-        ' 搜索深度：' + AI.maxDepth +
+        ' 搜索深度：' + completedDepth +
         ' 搜索分支：' + AI.number + '个' +
         ' 最佳着法评估：' + val.value + '分' +
-        ' 搜索用时：' + (nowTime - startedTime) + '毫秒')
+        ' 搜索用时：' + (Date.now() - startedTime) + '毫秒')
       return [piece.x, piece.y, val.x, val.y]
     } else {
       return null;
     }
   },
-  getMoves(map, colour) {
+  getMoves(map, colour, isRoot = true) {
     var moves = [];
 
     //检查是否长将
-    var foul = XiangqiTeller.checkFoul(refereeingOfficer.phaseContext);
+    var foul = isRoot && XiangqiTeller.checkFoul(refereeingOfficer.phaseContext);
 
     //取得棋盘上所有棋子
     for (var row = 0; row < map.length; row++) {
@@ -919,78 +910,49 @@ var AI = {
 
 };
 
-/**
- *@params
- * aValue: 我方棋手value
- * bValue: 对方棋手value
- * depth: 层级
- * map: 棋局
- * side: side ∈{1,-1}代表选手
- */
-function getAlphaBeta(aValue, bValue, depth, map, side) {
-  var rootKey;
-  if (depth == 0) {
-    return { "value": XiangqiTeller.evaluate(map, side) };
+function getAlphaBeta(alpha, beta, depth, map, side, ply) {
+  if (Date.now() >= AI.deadline) {
+    AI.timedOut = true;
+    return { value: 0 };
   }
 
-  //根据棋盘情况，获取可用棋子的走法;
-  var moves = AI.getMoves(map, side);
-  for (var i = 0; i < moves.length; i++) {
-    var move = moves[i];
-    let mapCopy = deepClone(map)
-    mapCopy[move.newY][move.newX] = move.key;
-    mapCopy[move.oldY][move.oldX] = null;
-    move.value = XiangqiTeller.evaluate(mapCopy, side);
+  if (depth === 0) {
+    return { value: XiangqiTeller.evaluate(map, side) };
+  }
+
+  var moves = AI.getMoves(map, side, ply === 0);
+  if (!moves.length) return { value: -AI.mateValue + ply };
+
+  for (var move of moves) {
+    var piece = new XiangqiPiece(move.key, move.oldY, move.oldX);
+    var target = map[move.newY][move.newX];
+    var capturedValue = target ? new XiangqiPiece(target, move.newY, move.newX).getValue()[move.newY][move.newX] : 0;
+    move.order = capturedValue + piece.getValue()[move.newY][move.newX] - piece.positionValue() * side;
+  }
+  moves.sort((a, b) => b.order - a.order);
+
+  var best = { value: -Infinity };
+  for (var move of moves) {
+    var target = map[move.newY][move.newX];
+    map[move.newY][move.newX] = move.key;
+    map[move.oldY][move.oldX] = null;
     AI.number++;
-  }
 
-  moves = moves.sort((a, b) => b.value - a.value).slice(0, 10)
+    var value = target === "j0" || target === "J0"
+      ? AI.mateValue - ply
+      : -getAlphaBeta(-beta, -alpha, depth - 1, map, -side, ply + 1).value;
 
-  //这里排序以后会增加效率
-  for (var i = 0; i < moves.length; i++) {
-    //走这个走法;
-    var move = moves[i];
-    var { key, oldX, oldY, newX, newY } = { ...move };
+    map[move.oldY][move.oldX] = move.key;
+    map[move.newY][move.newX] = target;
+    if (AI.timedOut) return { value: 0 };
 
-    var clearKey = map[newY][newX] || "";
-    map[newY][newX] = key;
-    map[oldY][oldX] = null;
-
-    if (clearKey == "j0" || clearKey == "J0") {//被吃老将,撤消这个走法;
-      map[oldY][oldX] = key;
-      map[newY][newX] = null;
-      if (clearKey) {
-        map[newY][newX] = clearKey;
-      }
-      return { "key": key, "x": newX, "y": newY, "value": 8888 };
-    } else {
-      var val = -getAlphaBeta(-bValue, -aValue, depth - 1, map, -side).value;
-      //撤消这个走法;　
-      map[oldY][oldX] = key;
-      map[newY][newX] = null;
-      if (clearKey) {
-        map[newY][newX] = clearKey;
-      }
-      if (val >= bValue) {
-        //将这个走法记录到历史表中;
-        return { "key": key, "x": newX, "y": newY, "value": bValue };
-      }
-      if (val > aValue) {
-        aValue = val; //设置最佳走法;
-        if (AI.maxDepth == depth) rootKey = { "key": key, "x": newX, "y": newY, "value": aValue };
-      }
+    if (value > best.value) {
+      best = { key: move.key, x: move.newX, y: move.newY, value };
     }
+    alpha = Math.max(alpha, value);
+    if (alpha >= beta) break;
   }
-  //将这个走法记录到历史表中;
-  if (AI.maxDepth == depth) {//已经递归回根了
-    if (!rootKey) {
-      //没有最佳走法，说明被将死了，返回null
-      return null;
-    } else {
-      return rootKey;
-    }
-  }
-  return { "key": key, "x": newX, "y": newY, "value": aValue };
+  return best;
 }
 
 const PlayerColor = {
@@ -1028,7 +990,7 @@ class Player {
     }
     jOlly.getEle("clickAudio").play();
     // 走棋之后，将控制交给玩家
-    refereeingOfficer.isPlay = true;
+    if (targetKey !== "j0" && targetKey !== "J0") refereeingOfficer.isPlay = true;
   }
 
   AutoClickMan(attacker, oldX, oldY, target, newX, newY) {
@@ -1146,52 +1108,95 @@ class PubSub {
 const eventBus = new PubSub();
 
 const aiTracer = {
+  timer: null,
   // 初始化，订阅行动事件
   // IYT 表示 it's your turn
   // 在AI走棋之前，先订阅IYT事件，然后在AI走棋之后，发布IYT事件，让玩家走棋
   init() {
-    eventBus.subscribe('IYT', () => {
-      setTimeout(() => gameRoom.otherPlayer.AutoPlay(), 500);
-    });
+    eventBus.subscribe('IYT', () => this.schedule(500));
+  },
+  schedule(delay) {
+    this.cancel();
+    refereeingOfficer.isPlay = false;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      gameRoom.otherPlayer.AutoPlay();
+    }, delay);
+  },
+  cancel() {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
   },
 }
 
 class ContestHandler {
-  init(map) {
+  init(map, computerStarts = false) {
+    aiTracer.cancel();
+    refereeingOfficer.reset();
+    this.computerStarts = computerStarts;
     this.mapBackup = deepClone(map);
     this.map = deepClone(map); //初始化棋盘
     this.nowManKey = null;  //现在要操作的棋子
     this.selectedPos = null; // 当前选中棋子的位置
     refereeingOfficer.isPlay = true;  //是否能走棋
     gameHolder.pane.isShow = false;  //隐藏方块
+    gameHolder.dot.dots = [];
     gameHolder.drawBg();
     gameHolder.drawPieces();
 
     //绑定点击事件
-    gameHolder.canvas.addEventListener("click", (evt) => { this.clickCanvas(evt) });
+    if (!this.clickHandlerBound) {
+      gameHolder.canvas.addEventListener("click", (evt) => { this.clickCanvas(evt) });
+      this.clickHandlerBound = true;
+    }
+    if (computerStarts) aiTracer.schedule(300);
   }
 
   //悔棋
   regret() {
     var map = deepClone(this.mapBackup);
     var pace = refereeingOfficer.phaseContext;
-    pace.pop();
-    pace.pop();
+    var beforePlayerMove = null;
+    var playerMoveIndex = -1;
 
     for (var i = 0; i < pace.length; i++) {
+      if (!/^[0-8][0-9][0-8][0-9]$/.test(pace[i])) {
+        console.error("无法悔棋：棋谱记录无效", pace[i]);
+        return;
+      }
       var p = pace[i].split("")
       var x = parseInt(p[0], 10);
       var y = parseInt(p[1], 10);
       var newX = parseInt(p[2], 10);
       var newY = parseInt(p[3], 10);
       var key = map[y][x];
+      if (!key || !XiangqiRules.piecesBoard[key]) {
+        console.error("无法悔棋：棋谱与初始棋盘不一致", pace[i]);
+        return;
+      }
+      if (XiangqiTeller.getPiceColor(key) === gameRoom.currentPlayer.colour) {
+        beforePlayerMove = deepClone(map);
+        playerMoveIndex = i;
+      }
       map[newY][newX] = key;
       map[y][x] = null;
-      if (i == pace.length - 1) {
-        gameHolder.showPane(newX, newY, x, y)
-      }
     }
-    this.map = map;
+
+    if (playerMoveIndex === -1) return;
+    aiTracer.cancel();
+    pace.length = playerMoveIndex;
+    this.map = beforePlayerMove;
+    this.nowManKey = null;
+    this.selectedPos = null;
+    gameHolder.dot.dots = [];
+    if (pace.length) {
+      var lastMove = pace[pace.length - 1].split("").map(Number);
+      gameHolder.showPane(lastMove[0], lastMove[1], lastMove[2], lastMove[3]);
+    } else {
+      gameHolder.pane.isShow = false;
+    }
     refereeingOfficer.isPlay = true;
     gameHolder.drawPieces();
   }
@@ -1506,14 +1511,11 @@ function playBtn(e) {
   gameRoom.otherPlayer.colour = PlayerColor.black;
   gameRoom.currentPlayer.imgColour = PlayerColor.red;
   gameRoom.otherPlayer.imgColour = PlayerColor.black;
-  contestHandler.init(OffensiveManual);
+  contestHandler.init(OffensiveManual, playerSide != 'first');
 
   if (playerSide != 'first') {
     gameRoom.currentPlayer.imgColour = PlayerColor.black;
     gameRoom.otherPlayer.imgColour = PlayerColor.red;
-    setTimeout(() => {
-      gameRoom.otherPlayer.AutoPlay();
-    }, 300);
   }
   jOlly.getEle("chessBox").style.display = "block";
   jOlly.getEle("menuBox").style.display = "none";
@@ -1533,6 +1535,8 @@ function regretBtn(e) {
 }
 
 function gohomeBtn(e) {
+  aiTracer.cancel();
+  refereeingOfficer.isPlay = false;
   jOlly.getEle("chessBox").style.display = "none";
   jOlly.getEle("menuBox").style.display = "block";
   jOlly.getEle("indexBox").style.display = "block";
@@ -1555,7 +1559,7 @@ function menuGb(e) {
 function restartBtn(e) {
   if (confirm("是否确定要重新开始？")) {
     refereeingOfficer.isPlay = true;
-    contestHandler.init(contestHandler.mapBackup);
+    contestHandler.init(contestHandler.mapBackup, contestHandler.computerStarts);
   }
 }
 
@@ -1584,9 +1588,6 @@ var contestHandler = new ContestHandler();
 var gameHolder = new GameHolder();
 var refereeingOfficer = new ArbiterOfficer();
 var gameRoom = new GameRoom();
-
-// 玩家是否执红棋（先手），默认为true
-var playerIsRed = true;
 
 window.onload = function () {
   // 初始化回合追踪器，订阅事件
@@ -1622,5 +1623,3 @@ window.onload = function () {
   //换肤
   jOlly.getEle("stypeBtn").addEventListener("click", stypeBtn)
 }
-
-
